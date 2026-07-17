@@ -1,0 +1,896 @@
+import { create } from 'zustand';
+import type {
+  Member, Task, Proposal, Operation, AgentSwitch, Authorization,
+  AppNotification, TaskStatus, OperationAction, Artifact, ActivityEntry,
+  StreamEvent, KBEntry, TimelineEntry, ChatMessage, Conversation,
+  FlowTemplate, TaskFlow, FlowNode,
+} from './types';
+
+// ===== Seed Data =====
+
+const seedMembers: Member[] = [
+  { id: 'u1', type: 'human', name: '张明', avatar: '张', color: '#4f7cff' },
+  { id: 'u2', type: 'human', name: '李华', avatar: '李', color: '#00b894' },
+  { id: 'a1', type: 'agent', name: 'CodeBot', avatar: '🤖', color: '#e17055', capabilities: ['编码', '代码审查', '测试'], workloadLimit: 3 },
+  { id: 'a2', type: 'agent', name: 'ResearchBot', avatar: '🔍', color: '#fdcb6e', capabilities: ['调研', '文档撰写', '分析'], workloadLimit: 2 },
+  { id: 'a3', type: 'agent', name: 'DeployBot', avatar: '🚀', color: '#a29bfe', capabilities: ['部署', 'CI/CD', '运维'], workloadLimit: 1 },
+];
+
+const now = () => new Date().toISOString();
+
+function makeTask(
+  id: string, title: string, description: string, status: TaskStatus,
+  assigneeIds: string[], ownerType: 'human' | 'agent' | 'hybrid',
+  criteria: string, proposalRequired: boolean, currentAgentId?: string,
+): Task {
+  const ownerTypeResolved: 'human' | 'agent' | 'hybrid' = ownerType;
+  return {
+    id, title, description, projectId: 'p1', assigneeIds, status,
+    ownerType: ownerTypeResolved, acceptanceCriteria: criteria,
+    proposalRequired, artifacts: [], activityLog: [], createdAt: now(),
+    currentAgentId,
+  };
+}
+
+const seedTasks: Task[] = [
+  makeTask('t1', '用户认证模块开发', '实现 JWT 认证 + OAuth2 社交登录', 'in_progress', ['a1'], 'agent',
+    '通过所有单元测试，覆盖率 > 80%', true, 'a1'),
+  makeTask('t2', '竞品调研报告', '分析 3 个竞品的项目管理协作模式', 'in_review', ['a2'], 'agent',
+    '报告包含功能对比、优劣势分析、建议', false, 'a2'),
+  makeTask('t3', 'API 设计评审', '评审 RESTful API 设计文档', 'todo', ['u1', 'a1'], 'hybrid',
+    '架构师确认 + agent 自动校验通过', true),
+  makeTask('t4', '部署流程优化', '优化 CI/CD pipeline，缩短部署时间', 'backlog', ['u2'], 'human',
+    '部署时间缩短 30%', false),
+  makeTask('t5', '数据库 Schema 设计', '设计核心数据模型 ER 图', 'done', ['u1', 'a2'], 'hybrid',
+    'DBA review 通过', false),
+];
+
+const seedAuthorizations: Authorization[] = [
+  { id: 'auth1', agentId: 'a1', granterId: 'u1', level: 'auto_notify', operationTypes: ['create_task', 'update_status', 'update_field'], riskThreshold: 'reversible', revocable: true, active: true },
+  { id: 'auth2', agentId: 'a2', granterId: 'u1', level: 'autonomous', operationTypes: ['create_task', 'update_status', 'submit_artifact'], riskThreshold: 'reversible', revocable: true, active: true },
+  { id: 'auth3', agentId: 'a3', granterId: 'u2', level: 'proposal', operationTypes: ['publish', 'update_status'], riskThreshold: 'irreversible', revocable: true, active: true },
+];
+
+// ===== V2: Flow Templates =====
+
+const seedFlowTemplates: FlowTemplate[] = [
+  {
+    id: 'ft1', name: '标准开发流程', description: '需求→开发→测试→评审→发布',
+    isBuiltIn: true, category: '开发',
+    nodes: [
+      { id: 'fn1', type: 'start', label: '开始', assigneeType: 'any', status: 'pending' },
+      { id: 'fn2', type: 'task', label: '需求分析', assigneeType: 'any', status: 'pending', description: '明确需求和验收标准' },
+      { id: 'fn3', type: 'agent_work', label: 'Agent 开发', assigneeType: 'agent', status: 'pending', description: 'Agent 编码实现' },
+      { id: 'fn4', type: 'task', label: '代码审查', assigneeType: 'human', status: 'pending', description: '人类 Review 代码' },
+      { id: 'fn5', type: 'approval', label: '发布审批', assigneeType: 'human', status: 'pending', description: '审批通过后发布' },
+      { id: 'fn6', type: 'end', label: '完成', assigneeType: 'any', status: 'pending' },
+    ],
+  },
+  {
+    id: 'ft2', name: '调研报告流程', description: '选题→调研→分析→撰写→评审',
+    isBuiltIn: true, category: '调研',
+    nodes: [
+      { id: 'fn1', type: 'start', label: '开始', assigneeType: 'any', status: 'pending' },
+      { id: 'fn2', type: 'task', label: '确定选题', assigneeType: 'human', status: 'pending' },
+      { id: 'fn3', type: 'agent_work', label: 'Agent 调研', assigneeType: 'agent', status: 'pending' },
+      { id: 'fn4', type: 'agent_work', label: 'Agent 撰写', assigneeType: 'agent', status: 'pending' },
+      { id: 'fn5', type: 'review', label: '评审', assigneeType: 'human', status: 'pending' },
+      { id: 'fn6', type: 'end', label: '完成', assigneeType: 'any', status: 'pending' },
+    ],
+  },
+  {
+    id: 'ft3', name: '快速交付流程', description: 'Agent自主执行→通知人类',
+    isBuiltIn: true, category: '敏捷',
+    nodes: [
+      { id: 'fn1', type: 'start', label: '开始', assigneeType: 'any', status: 'pending' },
+      { id: 'fn2', type: 'agent_work', label: 'Agent 执行', assigneeType: 'agent', status: 'pending' },
+      { id: 'fn3', type: 'end', label: '完成', assigneeType: 'any', status: 'pending' },
+    ],
+  },
+];
+
+// ===== V2: Seed KB =====
+
+const seedKB: KBEntry[] = [
+  { id: 'kb1', kbType: 'enterprise', title: '代码规范', content: '所有代码必须通过 ESLint 检查，使用 TypeScript strict mode，函数长度不超过 50 行。', tags: ['规范', '代码质量'], createdBy: 'u1', createdAt: now(), updatedAt: now(), autoGenerated: false },
+  { id: 'kb2', kbType: 'project', projectId: 'p1', title: '项目架构说明', content: '前端 React + Vite，后端 Node.js + Express，数据库 PostgreSQL。API 统一 RESTful 风格。', tags: ['架构', '技术栈'], createdBy: 'a2', createdAt: now(), updatedAt: now(), autoGenerated: true, sourceTaskId: 't5' },
+  { id: 'kb3', kbType: 'project', projectId: 'p1', title: 'API 设计最佳实践', content: '1. 资源命名用复数 2. 使用 HTTP 状态码 3. 分页用 offset+limit 4. 错误返回统一格式', tags: ['API', '设计'], createdBy: 'a1', createdAt: now(), updatedAt: now(), autoGenerated: true, sourceTaskId: 't3' },
+];
+
+// ===== V2: Seed Timeline =====
+
+const seedTimeline: TimelineEntry[] = [
+  { id: 'tl1', taskId: 't1', type: 'create', memberId: 'u1', memberType: 'human', title: '创建任务', detail: '用户认证模块开发', timestamp: now(), icon: '📋' },
+  { id: 'tl2', taskId: 't1', type: 'assign', memberId: 'u1', memberType: 'human', title: '分配 Agent', detail: 'CodeBot 开始执行', timestamp: now(), icon: '👤' },
+  { id: 'tl3', taskId: 't1', type: 'agent_action', memberId: 'a1', memberType: 'agent', title: 'Agent 开始工作', detail: '分析需求，制定实现计划', timestamp: now(), icon: '🤖' },
+  { id: 'tl4', taskId: 't1', type: 'status_change', memberId: 'a1', memberType: 'agent', title: '状态变更', detail: 'backlog → in_progress', timestamp: now(), icon: '🔄' },
+  { id: 'tl5', taskId: 't1', type: 'agent_action', memberId: 'a1', memberType: 'agent', title: '生成 JWT 模块', detail: '已完成 token 签发与验证逻辑', timestamp: now(), icon: '⚡' },
+  { id: 'tl6', taskId: 't2', type: 'create', memberId: 'u1', memberType: 'human', title: '创建任务', detail: '竞品调研报告', timestamp: now(), icon: '📋' },
+  { id: 'tl7', taskId: 't2', type: 'agent_action', memberId: 'a2', memberType: 'agent', title: 'Agent 完成调研', detail: '已收集 3 个竞品数据', timestamp: now(), icon: '🔍' },
+  { id: 'tl8', taskId: 't2', type: 'artifact', memberId: 'a2', memberType: 'agent', title: '提交产出物', detail: '竞品分析报告 v1', timestamp: now(), icon: '📄' },
+  { id: 'tl9', taskId: 't2', type: 'status_change', memberId: 'a2', memberType: 'agent', title: '状态变更', detail: 'in_progress → in_review', timestamp: now(), icon: '🔄' },
+  { id: 'tl10', taskId: 't5', type: 'kb_update', memberId: 'a2', memberType: 'agent', title: '知识库自动沉淀', detail: '从「数据库 Schema 设计」中沉淀了项目架构说明', timestamp: now(), icon: '📚' },
+];
+
+// ===== Store Interface =====
+
+interface StoreState {
+  members: Member[];
+  tasks: Task[];
+  proposals: Proposal[];
+  operations: Operation[];
+  agentSwitches: AgentSwitch[];
+  authorizations: Authorization[];
+  notifications: AppNotification[];
+  // V2 state
+  streamEvents: StreamEvent[];
+  kbEntries: KBEntry[];
+  timeline: TimelineEntry[];
+  chatMessages: ChatMessage[];
+  conversations: Conversation[];
+  flowTemplates: FlowTemplate[];
+  taskFlows: TaskFlow[];
+
+  currentUserId: string; // the human "me"
+  selectedTaskId: string | null;
+  filterOwnerType: 'all' | 'human' | 'agent' | 'hybrid';
+
+  // Actions
+  setSelectedTask: (id: string | null) => void;
+  setFilterOwnerType: (t: 'all' | 'human' | 'agent' | 'hybrid') => void;
+
+  createTask: (data: Partial<Task>) => string;
+  updateTaskStatus: (taskId: string, status: TaskStatus, actorId?: string) => void;
+  updateTaskField: (taskId: string, field: keyof Task, value: unknown, actorId?: string) => void;
+  assignMember: (taskId: string, memberId: string, actorId?: string) => void;
+  removeMember: (taskId: string, memberId: string, actorId?: string) => void;
+  deleteTask: (taskId: string, actorId?: string) => void;
+  addArtifact: (taskId: string, artifact: Omit<Artifact, 'id' | 'createdAt'>) => void;
+
+  // Undo / Redo
+  undo: (operationId: string) => void;
+  redo: (operationId: string) => void;
+  undoLastN: (taskId: string, n: number) => void;
+
+  // Proposals
+  createProposal: (p: Omit<Proposal, 'id' | 'status' | 'createdAt'>) => string;
+  approveProposal: (id: string, comment?: string) => void;
+  rejectProposal: (id: string, comment?: string) => void;
+
+  // Authorization
+  grantAuthorization: (auth: Omit<Authorization, 'id' | 'active'>) => void;
+  revokeAuthorization: (id: string) => void;
+  updateAuthLevel: (id: string, level: Authorization['level']) => void;
+
+  // Agent Switch
+  switchAgent: (taskId: string, toAgentId: string, trigger: AgentSwitch['trigger'], humanNote?: string) => void;
+
+  // Notifications
+  markNotificationRead: (id: string) => void;
+  clearNotifications: () => void;
+
+  // V2: Agent Work Stream
+  streamEvents: StreamEvent[];
+  startAgentStream: (taskId: string, agentId: string) => void;
+  pushStreamEvent: (taskId: string, agentId: string, type: StreamEvent['type'], content: string, progress?: number) => void;
+  clearStreamEvents: (taskId: string) => void;
+
+  // V2: Knowledge Base
+  kbEntries: KBEntry[];
+  addKBEntry: (entry: Omit<KBEntry, 'id' | 'createdAt' | 'updatedAt'>) => string;
+  updateKBEntry: (id: string, content: string) => void;
+  deleteKBEntry: (id: string) => void;
+  autoGenerateKB: (taskId: string) => void;
+
+  // V2: Timeline
+  timeline: TimelineEntry[];
+  addTimelineEntry: (taskId: string, type: TimelineEntry['type'], memberId: string, title: string, detail?: string, icon?: string) => void;
+
+  // V2: Chat
+  chatMessages: ChatMessage[];
+  conversations: Conversation[];
+  sendMessage: (scope: ChatMessage['scope'], scopeId: string, senderId: string, content: string, replyToId?: string) => void;
+  getOrCreateConversation: (scope: ChatMessage['scope'], scopeId: string, participantIds: string[], title: string) => string;
+
+  // V2: Custom Flow
+  flowTemplates: FlowTemplate[];
+  taskFlows: TaskFlow[];
+  applyFlowTemplate: (taskId: string, templateId: string) => void;
+  addFlowNode: (taskId: string, node: Omit<FlowNode, 'id'>) => void;
+  removeFlowNode: (taskId: string, nodeId: string) => void;
+  completeFlowNode: (taskId: string, nodeId: string, memberId: string) => void;
+  suggestFlowTemplate: (taskId: string) => FlowTemplate | null;
+
+  // Internal
+  _pushNotification: (n: Omit<AppNotification, 'id' | 'timestamp' | 'read'>) => void;
+  _logActivity: (taskId: string, memberId: string, memberType: 'human' | 'agent', action: string, detail?: string) => void;
+  _checkAuth: (agentId: string, operationType: string) => Authorization | undefined;
+}
+
+// ===== Helpers =====
+
+let idCounter = 1000;
+const genId = (prefix: string) => `${prefix}_${++idCounter}`;
+
+function generateBackward(forward: OperationAction): OperationAction | null {
+  const { type, targetId, field } = forward;
+  switch (type) {
+    case 'update_status':
+    case 'update_field':
+      return { type: 'update_field', targetType: 'task', targetId, field, beforeValue: forward.afterValue, afterValue: forward.beforeValue };
+    case 'assign_member':
+      return { type: 'remove_member', targetType: 'task', targetId, field, beforeValue: forward.afterValue, afterValue: forward.beforeValue };
+    case 'remove_member':
+      return { type: 'assign_member', targetType: 'task', targetId, field, beforeValue: forward.afterValue, afterValue: forward.beforeValue };
+    case 'create_task':
+      return { type: 'delete_task', targetType: 'task', targetId, field, beforeValue: forward.afterValue, afterValue: forward.beforeValue };
+    case 'delete_task':
+      return { type: 'create_task', targetType: 'task', targetId, field, beforeValue: forward.afterValue, afterValue: forward.beforeValue };
+    case 'submit_artifact':
+      return { type: 'update_field', targetType: 'task', targetId, field: 'artifacts', beforeValue: forward.afterValue, afterValue: forward.beforeValue };
+    case 'publish':
+    case 'send_notification':
+      return null; // irreversible
+    default:
+      return null;
+  }
+}
+
+function describeOperation(action: OperationAction): string {
+  const val = (v: unknown) => typeof v === 'string' ? v : JSON.stringify(v);
+  switch (action.type) {
+    case 'create_task': return `创建任务`;
+    case 'update_status': return `状态变更: ${val(action.beforeValue)} → ${val(action.afterValue)}`;
+    case 'update_field': return `更新字段 ${action.field || ''}: ${val(action.beforeValue)} → ${val(action.afterValue)}`;
+    case 'assign_member': return `分配成员`;
+    case 'remove_member': return `移除成员`;
+    case 'delete_task': return `删除任务`;
+    case 'submit_artifact': return `提交产出物: ${val(action.afterValue)}`;
+    case 'publish': return `发布 (不可逆)`;
+    case 'send_notification': return `发送通知 (不可逆)`;
+    default: return action.type;
+  }
+}
+
+// ===== Store =====
+
+export const useStore = create<StoreState>((set, get) => ({
+  members: seedMembers,
+  tasks: seedTasks,
+  proposals: [],
+  operations: [],
+  agentSwitches: [],
+  authorizations: seedAuthorizations,
+  notifications: [
+    { id: 'n1', title: 'Agent 提交提案', message: 'CodeBot 请求将「用户认证模块开发」状态改为 in_review', level: 'high', timestamp: now(), read: false, actionType: 'proposal' },
+    { id: 'n2', title: 'Agent 自动执行', message: 'ResearchBot 已完成竞品调研报告初稿', level: 'low', timestamp: now(), read: false, actionType: 'agent_action' },
+  ],
+  // V2 state
+  streamEvents: [],
+  kbEntries: seedKB,
+  timeline: seedTimeline,
+  chatMessages: [
+    { id: 'cm1', scope: 'task', scopeId: 't1', senderId: 'a1', senderType: 'agent', content: '开始分析用户认证模块需求，预计需要 JWT 签发、验证中间件、OAuth2 回调三个部分。', timestamp: now() },
+    { id: 'cm2', scope: 'task', scopeId: 't1', senderId: 'u1', senderType: 'human', content: 'OAuth2 先做 GitHub 登录，其他的后面再加。', timestamp: now() },
+    { id: 'cm3', scope: 'task', scopeId: 't1', senderId: 'a1', senderType: 'agent', content: '收到，优先实现 GitHub OAuth2。JWT 部分已完成，正在编写测试。', timestamp: now() },
+    { id: 'cm4', scope: 'task', scopeId: 't2', senderId: 'a2', senderType: 'agent', content: '调研报告初稿已完成，包含 Jira、Linear、Asana 三个竞品的对比分析。', timestamp: now() },
+  ],
+  conversations: [
+    { id: 'cv1', scope: 'task', scopeId: 't1', title: '用户认证模块开发 - 任务对话', participantIds: ['u1', 'a1'], lastMessageAt: now() },
+    { id: 'cv2', scope: 'task', scopeId: 't2', title: '竞品调研报告 - 任务对话', participantIds: ['u1', 'a2'], lastMessageAt: now() },
+  ],
+  flowTemplates: seedFlowTemplates,
+  taskFlows: [
+    { id: 'tf1', taskId: 't1', templateId: 'ft1', currentNodeId: 'fn3', nodes: seedFlowTemplates[0].nodes.map((n, i) => ({ ...n, status: i < 2 ? 'done' : i === 2 ? 'active' : 'pending', completedById: i < 2 ? (i === 0 ? 'u1' : 'u1') : undefined, completedAt: i < 2 ? now() : undefined })) },
+    { id: 'tf2', taskId: 't2', templateId: 'ft2', currentNodeId: 'fn5', nodes: seedFlowTemplates[1].nodes.map((n, i) => ({ ...n, status: i < 4 ? 'done' : i === 4 ? 'active' : 'pending', completedById: i < 4 ? (i === 1 ? 'u1' : 'a2') : undefined, completedAt: i < 4 ? now() : undefined })) },
+  ],
+
+  currentUserId: 'u1',
+  selectedTaskId: null,
+  filterOwnerType: 'all',
+
+  setSelectedTask: (id) => set({ selectedTaskId: id }),
+  setFilterOwnerType: (t) => set({ filterOwnerType: t }),
+
+  _pushNotification: (n) => set((s) => ({
+    notifications: [{ ...n, id: genId('n'), timestamp: now(), read: false }, ...s.notifications],
+  })),
+
+  _logActivity: (taskId, memberId, memberType, action, detail) => set((s) => ({
+    tasks: s.tasks.map((t) => t.id === taskId ? {
+      ...t,
+      activityLog: [...t.activityLog, { id: genId('act'), taskId, memberId, memberType, action, detail, timestamp: now() } as ActivityEntry],
+    } : t),
+  })),
+
+  _checkAuth: (agentId, operationType) => {
+    const auths = get().authorizations.filter(a => a.agentId === agentId && a.active && a.operationTypes.includes(operationType));
+    return auths[0];
+  },
+
+  createTask: (data) => {
+    const id = genId('t');
+    const me = get().currentUserId;
+    const task: Task = {
+      id, title: data.title || '新任务', description: data.description || '',
+      projectId: 'p1', assigneeIds: data.assigneeIds || [me],
+      status: data.status || 'backlog', ownerType: data.ownerType || 'human',
+      acceptanceCriteria: data.acceptanceCriteria || '', proposalRequired: data.proposalRequired || false,
+      artifacts: [], activityLog: [], createdAt: now(), currentAgentId: data.currentAgentId,
+    };
+    set((s) => ({ tasks: [...s.tasks, task] }));
+    get()._logActivity(id, me, 'human', '创建任务');
+
+    const op: Operation = {
+      id: genId('op'), taskId: id, actorId: me, actorType: 'human',
+      forward: { type: 'create_task', targetType: 'task', targetId: id, beforeValue: null, afterValue: task.title },
+      backward: { type: 'delete_task', targetType: 'task', targetId: id, beforeValue: task.title, afterValue: null },
+      timestamp: now(), status: 'active', irreversible: false,
+      description: `创建任务: ${task.title}`,
+    };
+    set((s) => ({ operations: [...s.operations, op] }));
+    return id;
+  },
+
+  updateTaskStatus: (taskId, status, actorId) => {
+    const s = get();
+    const task = s.tasks.find(t => t.id === taskId);
+    if (!task) return;
+    const actor = actorId || s.currentUserId;
+    const member = s.members.find(m => m.id === actor)!;
+    const oldStatus = task.status;
+
+    set((st) => ({
+      tasks: st.tasks.map(t => t.id === taskId ? { ...t, status } : t),
+    }));
+    get()._logActivity(taskId, actor, member.type, '状态变更', `${oldStatus} → ${status}`);
+
+    const op: Operation = {
+      id: genId('op'), taskId, actorId: actor, actorType: member.type,
+      forward: { type: 'update_status', targetType: 'task', targetId: taskId, field: 'status', beforeValue: oldStatus, afterValue: status },
+      backward: generateBackward({ type: 'update_status', targetType: 'task', targetId: taskId, field: 'status', beforeValue: oldStatus, afterValue: status }),
+      timestamp: now(), status: 'active', irreversible: false,
+      description: `状态变更: ${oldStatus} → ${status}`,
+    };
+    set((st) => ({ operations: [...st.operations, op] }));
+
+    if (member.type === 'agent') {
+      const auth = s._checkAuth(actor, 'update_status');
+      if (auth && (auth.level === 'autonomous' || auth.level === 'auto_notify')) {
+        get()._pushNotification({ title: 'Agent 自动变更状态', message: `${member.name} 将「${task.title}」状态改为 ${status}`, level: auth.level === 'auto_notify' ? 'medium' : 'low', actionType: 'agent_action', actionId: op.id });
+      }
+    }
+  },
+
+  updateTaskField: (taskId, field, value, actorId) => {
+    const s = get();
+    const task = s.tasks.find(t => t.id === taskId);
+    if (!task) return;
+    const actor = actorId || s.currentUserId;
+    const member = s.members.find(m => m.id === actor)!;
+    const oldValue = (task as Record<string, unknown>)[field as string];
+
+    set((st) => ({
+      tasks: st.tasks.map(t => t.id === taskId ? { ...t, [field]: value } : t),
+    }));
+    get()._logActivity(taskId, actor, member.type, `更新${String(field)}`);
+
+    const op: Operation = {
+      id: genId('op'), taskId, actorId: actor, actorType: member.type,
+      forward: { type: 'update_field', targetType: 'task', targetId: taskId, field: String(field), beforeValue: oldValue, afterValue: value },
+      backward: generateBackward({ type: 'update_field', targetType: 'task', targetId: taskId, field: String(field), beforeValue: oldValue, afterValue: value }),
+      timestamp: now(), status: 'active', irreversible: false,
+      description: `更新 ${String(field)}: ${String(oldValue)} → ${String(value)}`,
+    };
+    set((st) => ({ operations: [...st.operations, op] }));
+  },
+
+  assignMember: (taskId, memberId, actorId) => {
+    const s = get();
+    const task = s.tasks.find(t => t.id === taskId);
+    if (!task || task.assigneeIds.includes(memberId)) return;
+    const actor = actorId || s.currentUserId;
+    const member = s.members.find(m => m.id === actor)!;
+    const assignedMember = s.members.find(m => m.id === memberId)!;
+    const oldAssignees = [...task.assigneeIds];
+
+    set((st) => ({
+      tasks: st.tasks.map(t => t.id === taskId ? { ...t, assigneeIds: [...t.assigneeIds, memberId] } : t),
+    }));
+    get()._logActivity(taskId, actor, member.type, '分配成员', assignedMember.name);
+
+    const op: Operation = {
+      id: genId('op'), taskId, actorId: actor, actorType: member.type,
+      forward: { type: 'assign_member', targetType: 'task', targetId: taskId, field: 'assigneeIds', beforeValue: oldAssignees, afterValue: [...oldAssignees, memberId] },
+      backward: generateBackward({ type: 'assign_member', targetType: 'task', targetId: taskId, field: 'assigneeIds', beforeValue: oldAssignees, afterValue: [...oldAssignees, memberId] }),
+      timestamp: now(), status: 'active', irreversible: false,
+      description: `分配成员: ${assignedMember.name}`,
+    };
+    set((st) => ({ operations: [...st.operations, op] }));
+  },
+
+  removeMember: (taskId, memberId, actorId) => {
+    const s = get();
+    const task = s.tasks.find(t => t.id === taskId);
+    if (!task || !task.assigneeIds.includes(memberId)) return;
+    const actor = actorId || s.currentUserId;
+    const member = s.members.find(m => m.id === actor)!;
+    const oldAssignees = [...task.assigneeIds];
+
+    set((st) => ({
+      tasks: st.tasks.map(t => t.id === taskId ? { ...t, assigneeIds: t.assigneeIds.filter(id => id !== memberId) } : t),
+    }));
+    get()._logActivity(taskId, actor, member.type, '移除成员');
+
+    const op: Operation = {
+      id: genId('op'), taskId, actorId: actor, actorType: member.type,
+      forward: { type: 'remove_member', targetType: 'task', targetId: taskId, field: 'assigneeIds', beforeValue: oldAssignees, afterValue: oldAssignees.filter(id => id !== memberId) },
+      backward: generateBackward({ type: 'remove_member', targetType: 'task', targetId: taskId, field: 'assigneeIds', beforeValue: oldAssignees, afterValue: oldAssignees.filter(id => id !== memberId) }),
+      timestamp: now(), status: 'active', irreversible: false,
+      description: `移除成员`,
+    };
+    set((st) => ({ operations: [...st.operations, op] }));
+  },
+
+  deleteTask: (taskId, actorId) => {
+    const s = get();
+    const task = s.tasks.find(t => t.id === taskId);
+    if (!task) return;
+    const actor = actorId || s.currentUserId;
+    const member = s.members.find(m => m.id === actor)!;
+
+    set((st) => ({ tasks: st.tasks.filter(t => t.id !== taskId) }));
+    get()._logActivity(taskId, actor, member.type, '删除任务', task.title);
+
+    const op: Operation = {
+      id: genId('op'), taskId, actorId: actor, actorType: member.type,
+      forward: { type: 'delete_task', targetType: 'task', targetId: taskId, beforeValue: task.title, afterValue: null },
+      backward: { type: 'create_task', targetType: 'task', targetId: taskId, beforeValue: null, afterValue: task.title },
+      timestamp: now(), status: 'active', irreversible: false,
+      description: `删除任务: ${task.title}`,
+    };
+    set((st) => ({ operations: [...st.operations, op] }));
+  },
+
+  addArtifact: (taskId, artifact) => {
+    const fullArtifact: Artifact = { ...artifact, id: genId('art'), createdAt: now() };
+    set((s) => ({
+      tasks: s.tasks.map(t => t.id === taskId ? { ...t, artifacts: [...t.artifacts, fullArtifact] } : t),
+    }));
+    get()._logActivity(taskId, artifact.createdBy, get().members.find(m => m.id === artifact.createdBy)?.type || 'human', '提交产出物', artifact.name);
+
+    const op: Operation = {
+      id: genId('op'), taskId, actorId: artifact.createdBy,
+      actorType: get().members.find(m => m.id === artifact.createdBy)?.type || 'human',
+      forward: { type: 'submit_artifact', targetType: 'task', targetId: taskId, field: 'artifacts', beforeValue: null, afterValue: artifact.name },
+      backward: generateBackward({ type: 'submit_artifact', targetType: 'task', targetId: taskId, field: 'artifacts', beforeValue: null, afterValue: artifact.name }),
+      timestamp: now(), status: 'active', irreversible: false,
+      description: `提交产出物: ${artifact.name}`,
+    };
+    set((st) => ({ operations: [...st.operations, op] }));
+  },
+
+  // ===== Undo / Redo =====
+  undo: (operationId) => {
+    const s = get();
+    const op = s.operations.find(o => o.id === operationId);
+    if (!op || op.status !== 'active') return;
+
+    if (op.backward === null) {
+      get()._pushNotification({ title: '无法撤销', message: `操作"${op.description}"不可逆`, level: 'high', actionType: 'undo', actionId: op.id });
+      return;
+    }
+
+    // Apply backward
+    const bw = op.backward;
+    switch (bw.type) {
+      case 'update_field':
+      case 'update_status':
+        set((st) => ({
+          tasks: st.tasks.map(t => t.id === op.taskId ? { ...t, [bw.field!]: bw.afterValue } : t),
+        }));
+        break;
+      case 'remove_member':
+        // backward of assign_member is remove, backward of remove is assign
+        set((st) => ({
+          tasks: st.tasks.map(t => t.id === op.taskId ? { ...t, assigneeIds: bw.afterValue as string[] } : t),
+        }));
+        break;
+      case 'assign_member':
+        set((st) => ({
+          tasks: st.tasks.map(t => t.id === op.taskId ? { ...t, assigneeIds: bw.afterValue as string[] } : t),
+        }));
+        break;
+      case 'create_task':
+        // Undo delete: recreate
+        {
+          const task = s.tasks.find(t => t.id === op.taskId);
+          if (!task) {
+            // Task was deleted, we need to restore - but we don't have full snapshot
+            // For prototype, we skip full restore
+          }
+        }
+        break;
+      case 'delete_task':
+        set((st) => ({ tasks: st.tasks.filter(t => t.id !== op.taskId) }));
+        break;
+      default:
+        break;
+    }
+
+    set((st) => ({
+      operations: st.operations.map(o => o.id === operationId ? { ...o, status: 'undone' } : o),
+    }));
+    const actor = s.members.find(m => m.id === s.currentUserId)!;
+    get()._logActivity(op.taskId, s.currentUserId, 'human', '撤销操作', op.description);
+    get()._pushNotification({ title: '操作已撤销', message: `已撤销: ${op.description}`, level: 'medium', actionType: 'undo', actionId: op.id });
+  },
+
+  redo: (operationId) => {
+    const s = get();
+    const op = s.operations.find(o => o.id === operationId);
+    if (!op || op.status !== 'undone') return;
+
+    // Re-apply forward
+    const fw = op.forward;
+    switch (fw.type) {
+      case 'update_field':
+      case 'update_status':
+        set((st) => ({
+          tasks: st.tasks.map(t => t.id === op.taskId ? { ...t, [fw.field!]: fw.afterValue } : t),
+        }));
+        break;
+      case 'assign_member':
+      case 'remove_member':
+        set((st) => ({
+          tasks: st.tasks.map(t => t.id === op.taskId ? { ...t, assigneeIds: fw.afterValue as string[] } : t),
+        }));
+        break;
+      default:
+        break;
+    }
+
+    set((st) => ({
+      operations: st.operations.map(o => o.id === operationId ? { ...o, status: 'active' } : o),
+    }));
+    get()._logActivity(op.taskId, s.currentUserId, 'human', '重做操作', op.description);
+  },
+
+  undoLastN: (taskId, n) => {
+    const s = get();
+    const taskOps = s.operations.filter(o => o.taskId === taskId && o.status === 'active');
+    const toUndo = taskOps.slice(-n);
+    for (const op of toUndo) {
+      get().undo(op.id);
+    }
+  },
+
+  // ===== Proposals =====
+  createProposal: (p) => {
+    const id = genId('prop');
+    const proposal: Proposal = { ...p, id, status: 'pending', createdAt: now() };
+    set((s) => ({ proposals: [...s.proposals, proposal] }));
+    const task = get().tasks.find(t => t.id === p.taskId);
+    const proposer = get().members.find(m => m.id === p.proposerId);
+    get()._pushNotification({
+      title: '新提案待审批', message: `${proposer?.name} 提交了提案: ${p.description} (任务: ${task?.title})`,
+      level: 'high', actionType: 'proposal', actionId: id,
+    });
+    return id;
+  },
+
+  approveProposal: (id, comment) => {
+    const s = get();
+    const proposal = s.proposals.find(p => p.id === id);
+    if (!proposal || proposal.status !== 'pending') return;
+
+    // Apply the proposal
+    switch (proposal.type) {
+      case 'update_status':
+        get().updateTaskStatus(proposal.taskId, proposal.payload.status as TaskStatus, proposal.proposerId);
+        break;
+      case 'submit_artifact':
+        if (proposal.payload.artifact) {
+          get().addArtifact(proposal.taskId, proposal.payload.artifact as Omit<Artifact, 'id' | 'createdAt'>);
+        }
+        break;
+      case 'update_field':
+        if (proposal.payload.field && proposal.payload.value !== undefined) {
+          get().updateTaskField(proposal.taskId, proposal.payload.field as keyof Task, proposal.payload.value, proposal.proposerId);
+        }
+        break;
+      case 'create_task':
+        get().createTask(proposal.payload as Partial<Task>);
+        break;
+      default:
+        break;
+    }
+
+    set((st) => ({
+      proposals: st.proposals.map(p => p.id === id ? { ...p, status: 'approved', reviewerId: st.currentUserId, reviewedAt: now(), reviewComment: comment } : p),
+    }));
+    get()._pushNotification({ title: '提案已批准', message: `提案"${proposal.description}"已批准`, level: 'low', actionType: 'proposal', actionId: id });
+  },
+
+  rejectProposal: (id, comment) => {
+    const s = get();
+    const proposal = s.proposals.find(p => p.id === id);
+    if (!proposal || proposal.status !== 'pending') return;
+    set((st) => ({
+      proposals: st.proposals.map(p => p.id === id ? { ...p, status: 'rejected', reviewerId: st.currentUserId, reviewedAt: now(), reviewComment: comment } : p),
+    }));
+    const proposer = s.members.find(m => m.id === proposal.proposerId);
+    get()._pushNotification({ title: '提案被拒绝', message: `提案"${proposal.description}"被拒绝${comment ? `: ${comment}` : ''}`, level: 'medium', actionType: 'proposal', actionId: id });
+  },
+
+  // ===== Authorization =====
+  grantAuthorization: (auth) => {
+    const full: Authorization = { ...auth, id: genId('auth'), active: true };
+    set((s) => ({ authorizations: [...s.authorizations, full] }));
+    const agent = get().members.find(m => m.id === auth.agentId);
+    get()._pushNotification({ title: '授权已授予', message: `Agent ${agent?.name} 获得授权级别: ${auth.level}`, level: 'medium', actionType: 'system' });
+  },
+
+  revokeAuthorization: (id) => {
+    set((s) => ({
+      authorizations: s.authorizations.map(a => a.id === id ? { ...a, active: false } : a),
+    }));
+    get()._pushNotification({ title: '授权已撤销', message: `一个 agent 授权已被撤销`, level: 'medium', actionType: 'system' });
+  },
+
+  updateAuthLevel: (id, level) => {
+    set((s) => ({
+      authorizations: s.authorizations.map(a => a.id === id ? { ...a, level } : a),
+    }));
+  },
+
+  // ===== Agent Switch =====
+  switchAgent: (taskId, toAgentId, trigger, humanNote) => {
+    const s = get();
+    const task = s.tasks.find(t => t.id === taskId);
+    if (!task || !task.currentAgentId) return;
+    const fromAgent = s.members.find(m => m.id === task.currentAgentId);
+    const toAgent = s.members.find(m => m.id === toAgentId);
+    if (!fromAgent || !toAgent) return;
+
+    const taskOps = s.operations.filter(o => o.taskId === taskId);
+    const handover = {
+      taskSnapshot: { ...task },
+      operationHistory: taskOps,
+      artifactsProduced: task.artifacts,
+      reasoningSummary: `${fromAgent.name} 在此任务上执行了 ${taskOps.length} 次操作，产出 ${task.artifacts.length} 个产出物。`,
+      progressAssessment: `当前任务状态: ${task.status}`,
+      blockers: trigger === 'auto_blocked' ? ['遇到执行障碍'] : [],
+      nextStepsHint: ['继续执行剩余工作', 'review 已有产出物'],
+    };
+
+    const sw: AgentSwitch = {
+      id: genId('sw'), taskId, fromAgentId: fromAgent.id, toAgentId: toAgent.id,
+      trigger, contextHandover: handover, humanNote, switchedAt: now(), switchedById: s.currentUserId,
+    };
+
+    set((st) => ({
+      agentSwitches: [...st.agentSwitches, sw],
+      tasks: st.tasks.map(t => t.id === taskId ? {
+        ...t, currentAgentId: toAgentId,
+        assigneeIds: [...new Set([...t.assigneeIds.filter(id => id !== fromAgent.id), toAgentId])],
+      } : t),
+    }));
+
+    get()._logActivity(taskId, s.currentUserId, 'human', '切换 Agent', `${fromAgent.name} → ${toAgent.name}`);
+    get()._pushNotification({
+      title: 'Agent 已切换', message: `任务「${task.title}」: ${fromAgent.name} → ${toAgent.name}，上下文已继承`,
+      level: 'high', actionType: 'switch', actionId: sw.id,
+    });
+  },
+
+  // ===== V2: Agent Work Stream =====
+  startAgentStream: (taskId, agentId) => {
+    get().clearStreamEvents(taskId);
+  get().pushStreamEvent(taskId, agentId, 'info', '🚀 Agent 开始执行任务', 0);
+},
+
+pushStreamEvent: (taskId, agentId, type, content, progress) => {
+    const ev: StreamEvent = {
+      id: genId('se'), taskId, agentId, type, content, timestamp: now(), progress,
+    };
+    set((s) => ({ streamEvents: [...s.streamEvents, ev] }));
+    // Also add to timeline
+    const agent = get().members.find(m => m.id === agentId);
+    if (agent && (type === 'action' || type === 'output' || type === 'done')) {
+      get().addTimelineEntry(taskId, 'agent_action', agentId, type === 'done' ? 'Agent 完成执行' : 'Agent 工作中', content, type === 'done' ? '✅' : '🤖');
+    }
+  },
+
+  clearStreamEvents: (taskId) => set((s) => ({
+    streamEvents: s.streamEvents.filter(e => e.taskId !== taskId),
+  })),
+
+  // ===== V2: Knowledge Base =====
+  addKBEntry: (entry) => {
+    const id = genId('kb');
+    const full: KBEntry = { ...entry, id, createdAt: now(), updatedAt: now() };
+    set((s) => ({ kbEntries: [...s.kbEntries, full] }));
+    return id;
+  },
+
+  updateKBEntry: (id, content) => set((s) => ({
+    kbEntries: s.kbEntries.map(e => e.id === id ? { ...e, content, updatedAt: now() } : e),
+  })),
+
+  deleteKBEntry: (id) => set((s) => ({
+    kbEntries: s.kbEntries.filter(e => e.id !== id),
+  })),
+
+  autoGenerateKB: (taskId) => {
+    const s = get();
+    const task = s.tasks.find(t => t.id === taskId);
+    if (!task) return;
+    const agent = task.currentAgentId ? s.members.find(m => m.id === task.currentAgentId) : null;
+    const memberId = agent?.id || 'a1';
+    const memberType = agent?.type || 'agent';
+
+    // Simulate AI extracting knowledge from task
+    const title = `「${task.title}」经验沉淀`;
+    const content = `任务: ${task.title}\n描述: ${task.description}\n验收标准: ${task.acceptanceCriteria}\n产出物: ${task.artifacts.map(a => a.name).join(', ') || '无'}\n\n经验总结:\n- 执行过程中共产生 ${s.operations.filter(o => o.taskId === taskId).length} 次操作\n- 当前状态: ${task.status}\n- 关键决策点已记录`;
+
+    get().addKBEntry({
+      kbType: 'project', projectId: task.projectId,
+      title, content, tags: ['自动沉淀', task.ownerType],
+      createdBy: memberId, autoGenerated: true, sourceTaskId: taskId,
+    });
+
+    get().addTimelineEntry(taskId, 'kb_update', memberId, '知识库自动沉淀', `从「${task.title}」中提取经验并更新知识库`, '📚');
+    get()._pushNotification({ title: '知识库自动更新', message: `AI 从「${task.title}」中沉淀了经验到项目知识库`, level: 'low', actionType: 'system' });
+  },
+
+  // ===== V2: Timeline =====
+  addTimelineEntry: (taskId, type, memberId, title, detail, icon) => {
+    const s = get();
+    const member = s.members.find(m => m.id === memberId);
+    const entry: TimelineEntry = {
+      id: genId('tl'), taskId, type, memberId, memberType: member?.type || 'human',
+      title, detail, timestamp: now(),
+      icon: icon || (member?.type === 'agent' ? '🤖' : '👤'),
+    };
+    set((st) => ({ timeline: [...st.timeline, entry] }));
+  },
+
+  // ===== V2: Chat =====
+  sendMessage: (scope, scopeId, senderId, content, replyToId) => {
+    const s = get();
+    const sender = s.members.find(m => m.id === senderId);
+    if (!sender) return;
+    const msg: ChatMessage = {
+      id: genId('cm'), scope, scopeId, senderId, senderType: sender.type,
+      content, timestamp: now(), replyToId,
+    };
+    set((st) => ({ chatMessages: [...st.chatMessages, msg] }));
+
+    // Update conversation lastMessageAt
+    set((st) => ({
+      conversations: st.conversations.map(c =>
+        c.scope === scope && c.scopeId === scopeId
+          ? { ...c, lastMessageAt: now() }
+          : c
+      ),
+    }));
+
+    // Add to timeline if task scope
+    if (scope === 'task') {
+      get().addTimelineEntry(scopeId, 'comment', senderId, '发送消息', content.slice(0, 50), '💬');
+    }
+  },
+
+  getOrCreateConversation: (scope, scopeId, participantIds, title) => {
+    const s = get();
+    const existing = s.conversations.find(c => c.scope === scope && c.scopeId === scopeId);
+    if (existing) return existing.id;
+    const id = genId('cv');
+    const conv: Conversation = { id, scope, scopeId, title, participantIds, lastMessageAt: now() };
+    set((st) => ({ conversations: [...st.conversations, conv] }));
+    return id;
+  },
+
+  // ===== V2: Custom Flow =====
+  applyFlowTemplate: (taskId, templateId) => {
+    const s = get();
+    const template = s.flowTemplates.find(t => t.id === templateId);
+    if (!template) return;
+    // Remove existing flow for this task
+    const existing = s.taskFlows.filter(f => f.taskId !== taskId);
+    const nodes = template.nodes.map(n => ({ ...n, status: 'pending' as const }));
+    const flow: TaskFlow = {
+      id: genId('tf'), taskId, templateId,
+      nodes,
+      currentNodeId: nodes.length > 1 ? nodes[1].id : nodes[0]?.id,
+    };
+    // Mark first node done, second active
+    if (nodes.length > 0) { nodes[0].status = 'done'; nodes[0].completedById = s.currentUserId; nodes[0].completedAt = now(); }
+    if (nodes.length > 1) { nodes[1].status = 'active'; }
+    set(() => ({ taskFlows: [...existing, flow] }));
+    const task = s.tasks.find(t => t.id === taskId);
+    get()._pushNotification({ title: '流程已应用', message: `任务「${task?.title}」应用了流程模板: ${template.name}`, level: 'low', actionType: 'system' });
+  },
+
+  addFlowNode: (taskId, node) => {
+    const s = get();
+    const flow = s.taskFlows.find(f => f.taskId === taskId);
+    if (!flow) return;
+    const newNode: FlowNode = { ...node, id: genId('fn') };
+    set((st) => ({
+      taskFlows: st.taskFlows.map(f => f.taskId === taskId
+        ? { ...f, nodes: [...f.nodes.slice(0, -1), newNode, ...f.nodes.slice(-1)] }
+        : f),
+    }));
+  },
+
+  removeFlowNode: (taskId, nodeId) => {
+    const s = get();
+    const flow = s.taskFlows.find(f => f.taskId === taskId);
+    if (!flow) return;
+    // Don't allow removing start/end
+    const node = flow.nodes.find(n => n.id === nodeId);
+    if (!node || node.type === 'start' || node.type === 'end') return;
+    set((st) => ({
+      taskFlows: st.taskFlows.map(f => f.taskId === taskId
+        ? { ...f, nodes: f.nodes.filter(n => n.id !== nodeId) }
+        : f),
+    }));
+  },
+
+  completeFlowNode: (taskId, nodeId, memberId) => {
+    const s = get();
+    const flow = s.taskFlows.find(f => f.taskId === taskId);
+    if (!flow) return;
+    const nodeIdx = flow.nodes.findIndex(n => n.id === nodeId);
+    if (nodeIdx === -1) return;
+
+    const updatedNodes = flow.nodes.map((n, i) => {
+      if (i === nodeIdx) return { ...n, status: 'done' as const, completedById: memberId, completedAt: now() };
+      if (i === nodeIdx + 1 && n.status === 'pending') return { ...n, status: 'active' as const };
+      return n;
+    });
+
+    const nextActive = updatedNodes.find(n => n.status === 'active');
+    const completedNode = updatedNodes[nodeIdx];
+    const member = s.members.find(m => m.id === memberId);
+
+    set((st) => ({
+      taskFlows: st.taskFlows.map(f => f.taskId === taskId
+        ? { ...f, nodes: updatedNodes, currentNodeId: nextActive?.id || f.currentNodeId }
+        : f),
+    }));
+
+    // Add to timeline
+    get().addTimelineEntry(taskId, 'flow_node', memberId, `完成流程节点: ${completedNode.label}`, undefined, '✅');
+
+    // Auto-generate KB when flow completes
+    if (!nextActive) {
+      get()._pushNotification({ title: '流程已完成', message: `任务流程所有节点已完成`, level: 'medium', actionType: 'system' });
+      get().autoGenerateKB(taskId);
+    }
+  },
+
+  suggestFlowTemplate: (taskId) => {
+    const s = get();
+    const task = s.tasks.find(t => t.id === taskId);
+    if (!task) return null;
+    // Simple heuristic: match by keywords
+    const title = task.title.toLowerCase();
+    if (title.includes('调研') || title.includes('报告') || title.includes('分析')) {
+      return s.flowTemplates.find(t => t.id === 'ft2') || null;
+    }
+    if (title.includes('部署') || title.includes('发布') || title.includes('优化')) {
+      return s.flowTemplates.find(t => t.id === 'ft3') || null;
+    }
+    return s.flowTemplates.find(t => t.id === 'ft1') || null;
+  },
+
+  // ===== Notifications =====
+  markNotificationRead: (id) => set((s) => ({
+    notifications: s.notifications.map(n => n.id === id ? { ...n, read: true } : n),
+  })),
+
+  clearNotifications: () => set({ notifications: [] }),
+}));
